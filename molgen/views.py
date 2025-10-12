@@ -1,124 +1,163 @@
-# molgen/views.py
 from django.shortcuts import render
 from django.http import JsonResponse
 from rdkit import Chem
 from rdkit.Chem import AllChem
 from difflib import get_close_matches
 
-# A short list of known molecule names for typo correction (add more as needed)
-KNOWN_MOLECULES = [
-    "aspirin",
-    "benzene",
-    "caffeine",
-    "acetaminophen",
-    "nicotine",
-    "ethanol",
-    "glucose",
-    "adenine",
-    "guanine",
-    "cytosine",
-    "thymine",
-]
+MOLECULE_DICT = {
+    'benzene': 'C1=CC=CC=C1',
+    'ethanol': 'CCO',
+    'water': 'O',
+    'acetone': 'CC(=O)C',
+    'methane': 'C',
+    'ammonia': 'N',
+    'formaldehyde': 'C=O',
+    'phenol': 'C1=CC=C(C=C1)O',
+    'toluene': 'CC1=CC=CC=C1',
+}
 
 def index(request):
     return render(request, "molgen/index.html")
 
-
-def _normalize_input(s: str) -> str:
-    """Normalize user input: strip, lowercase."""
-    return (s or "").strip().lower()
-
-
-def _suggest_name(user_normalized: str, known_list=KNOWN_MOLECULES):
-    """Return (best_match, is_exact_match, suggestions_list)."""
-    lower_known = [k.lower() for k in known_list]
-    if user_normalized in lower_known:
-        return user_normalized, True, []
-    matches = get_close_matches(user_normalized, lower_known, n=3, cutoff=0.6)
-    if matches:
-        return matches[0], False, matches
-    return None, False, []
-
-
 def generate(request):
-    """
-    AJAX endpoint that accepts POST with 'input_text' (name or SMILES).
-    Returns JSON with:
-      - success: True/False
-      - used_name: corrected name if typo
-      - exact_match: whether it matched exactly
-      - suggestions: list of possible names
-      - molblock: 3D MolBlock (if SMILES valid)
-      - properties: formula, number of atoms
-      - atoms: list of atom labels
-      - bonds: list of bonds (pairs of atom indices)
-      - adjacency: dict mapping atom labels to connected atom labels
-      - message: user-friendly message
-    """
-    if request.method != "POST":
-        return JsonResponse({"success": False, "message": "POST required."})
+    if request.method == "POST":
+        raw_input = request.POST.get("input_text", "").strip()
+        exact_match = True
+        suggestions = []
 
-    raw_input = request.POST.get("input_text", "")
-    normalized = _normalize_input(raw_input)
+        # 1️⃣ Try input as SMILES (case-sensitive)
+        mol = Chem.MolFromSmiles(raw_input)
 
-    # Try typo-tolerant name matching first
-    best_name, exact, suggestions = _suggest_name(normalized)
-    used_name = best_name if best_name else normalized
-
-    # Try to parse as SMILES using RDKit
-    mol = Chem.MolFromSmiles(raw_input)
-    if mol is None:
-        # If name matches a known molecule, use placeholder small molecule
-        if best_name:
-            # Example placeholder; you can expand this with your own logic
-            if used_name == "benzene":
-                mol = Chem.MolFromSmiles("c1ccccc1")
-            elif used_name == "ethanol":
-                mol = Chem.MolFromSmiles("CCO")
+        # 2️⃣ If SMILES fails, try molecule name (lowercase)
+        if mol is None:
+            exact_match = False
+            name = raw_input.lower()
+            if name in MOLECULE_DICT:
+                mol = Chem.MolFromSmiles(MOLECULE_DICT[name])
+                exact_match = True
             else:
-                return JsonResponse({
-                    "success": False,
-                    "message": f"Invalid SMILES and no known molecule match for '{raw_input}'"
-                })
-        else:
-            return JsonResponse({"success": False, "message": "Invalid SMILES!"})
+                # Suggest closest names
+                suggestions = get_close_matches(name, MOLECULE_DICT.keys(), n=3, cutoff=0.6)
+                if suggestions:
+                    mol = Chem.MolFromSmiles(MOLECULE_DICT[suggestions[0]])
 
-    # Add hydrogens and generate 3D coordinates
-    mol_h = Chem.AddHs(mol)
-    AllChem.EmbedMolecule(mol_h, randomSeed=0xf00d)
-    AllChem.UFFOptimizeMolecule(mol_h)
-    molblock = Chem.MolToMolBlock(mol_h)
+        if mol is None:
+            return JsonResponse({"success": False, "message": "Invalid SMILES or unknown molecule!"})
 
-    # Simple properties
-    props = {
-        "NumAtoms": mol_h.GetNumAtoms(),
-        "Formula": Chem.rdMolDescriptors.CalcMolFormula(mol_h)
-    }
+        # 3️⃣ Generate 3D molecule
+        mol_h = Chem.AddHs(mol)
+        AllChem.EmbedMolecule(mol_h, randomSeed=0xf00d)
+        AllChem.UFFOptimizeMolecule(mol_h)
+        molblock = Chem.MolToMolBlock(mol_h)
 
-    # Prepare atom labels
-    atoms = [f"{atom.GetSymbol()}{i+1}" for i, atom in enumerate(mol_h.GetAtoms())]
+        # 4️⃣ Properties
+        props = {
+            "NumAtoms": mol_h.GetNumAtoms(),
+            "Formula": Chem.rdMolDescriptors.CalcMolFormula(mol_h)
+        }
 
-    # Prepare bonds as pairs of atom indices
-    bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol_h.GetBonds()]
+        # 5️⃣ Atom labels & adjacency
+        atoms = []
+        adjacency = {}
+        for i, atom in enumerate(mol_h.GetAtoms(), start=1):
+            label = f"{atom.GetSymbol()}{i}"
+            atoms.append(label)
+            adjacency[label] = []
+            for neighbor in atom.GetNeighbors():
+                neighbor_label = f"{neighbor.GetSymbol()}{neighbor.GetIdx()+1}"
+                adjacency[label].append(neighbor_label)
 
-    # Build adjacency dict
-    adjacency = {i: [] for i in range(len(atoms))}
-    for a, b in bonds:
-        adjacency[a].append(b)
-        adjacency[b].append(a)
+        return JsonResponse({
+            "success": True,
+            "molblock": molblock,
+            "properties": props,
+            "atoms": atoms,
+            "adjacency": adjacency,
+            "used_name": raw_input if exact_match else suggestions[0] if suggestions else raw_input,
+            "exact_match": exact_match,
+            "suggestions": suggestions
+        })
 
-    # Convert adjacency to readable labels
-    adjacency_readable = {atoms[i]: [atoms[n] for n in neighbors] for i, neighbors in adjacency.items()}
 
-    return JsonResponse({
-        "success": True,
-        "used_name": used_name,
-        "exact_match": exact,
-        "suggestions": suggestions,
-        "molblock": molblock,
-        "properties": props,
-        "atoms": atoms,
-        "bonds": bonds,
-        "adjacency": adjacency_readable,
-        "message": f"Using molecule: {used_name}" + ("" if exact else " (approx match)")
-    })
+# from django.shortcuts import render
+# from django.http import JsonResponse
+# from rdkit import Chem
+# from rdkit.Chem import AllChem
+# from difflib import get_close_matches
+
+# # Small dictionary of common molecules
+# MOLECULE_DICT = {
+#     'benzene': 'C1=CC=CC=C1',
+#     'ethanol': 'CCO',
+#     'water': 'O',
+#     'acetone': 'CC(=O)C',
+#     'methane': 'C',
+#     'ammonia': 'N',
+#     'formaldehyde': 'C=O',
+#     'phenol': 'C1=CC=C(C=C1)O',
+#     'toluene': 'CC1=CC=CC=C1',
+#     # Add more molecules here
+# }
+
+# def index(request):
+#     return render(request, "molgen/index.html")
+
+# def generate(request):
+#     if request.method == "POST":
+#         input_text = request.POST.get("input_text", "").strip().lower()
+#         exact_match = True
+#         suggestions = []
+
+#         # 1️⃣ Try SMILES first
+#         mol = Chem.MolFromSmiles(input_text)
+
+#         # 2️⃣ If SMILES failed, try exact name match
+#         if mol is None:
+#             exact_match = False
+#             if input_text in MOLECULE_DICT:
+#                 mol = Chem.MolFromSmiles(MOLECULE_DICT[input_text])
+#                 exact_match = True
+#             else:
+#                 # 3️⃣ If no exact match, find fuzzy suggestions
+#                 suggestions = get_close_matches(input_text, MOLECULE_DICT.keys(), n=3, cutoff=0.6)
+#                 if suggestions:
+#                     # Use first suggestion only if no SMILES provided
+#                     mol = Chem.MolFromSmiles(MOLECULE_DICT[suggestions[0]])
+
+#         # 4️⃣ If still None, return error
+#         if mol is None:
+#             return JsonResponse({"success": False, "message": "Invalid SMILES or unknown molecule!"})
+
+#         # 5️⃣ Generate 3D molecule
+#         mol_h = Chem.AddHs(mol)
+#         AllChem.EmbedMolecule(mol_h, randomSeed=0xf00d)
+#         AllChem.UFFOptimizeMolecule(mol_h)
+#         molblock = Chem.MolToMolBlock(mol_h)
+
+#         # 6️⃣ Properties
+#         props = {
+#             "NumAtoms": mol_h.GetNumAtoms(),
+#             "Formula": Chem.rdMolDescriptors.CalcMolFormula(mol_h)
+#         }
+
+#         # 7️⃣ Atom labels & adjacency
+#         atoms = []
+#         adjacency = {}
+#         for i, atom in enumerate(mol_h.GetAtoms(), start=1):
+#             label = f"{atom.GetSymbol()}{i}"
+#             atoms.append(label)
+#             adjacency[label] = []
+#             for neighbor in atom.GetNeighbors():
+#                 neighbor_label = f"{neighbor.GetSymbol()}{neighbor.GetIdx()+1}"
+#                 adjacency[label].append(neighbor_label)
+
+#         return JsonResponse({
+#             "success": True,
+#             "molblock": molblock,
+#             "properties": props,
+#             "atoms": atoms,
+#             "adjacency": adjacency,
+#             "used_name": input_text if exact_match else suggestions[0] if suggestions else input_text,
+#             "exact_match": exact_match,
+#             "suggestions": suggestions
+#         })
