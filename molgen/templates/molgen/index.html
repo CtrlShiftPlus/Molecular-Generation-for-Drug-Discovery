@@ -6,21 +6,162 @@
   <title>3D Molecule Generator</title>
   <link rel="stylesheet" href="{% static 'molgen/css/style.css' %}">
   <script src="https://unpkg.com/3dmol/build/3Dmol-min.js"></script>
-  <script src="{% static 'molgen/js/viewer.js' %}"></script>
+  <style>
+    body { font-family: sans-serif; padding: 20px; }
+    #viewer { width: 400px; height: 400px; margin-top: 20px; border:1px solid #ccc; }
+    #labels { margin-top: 10px; }
+    .atom-label { display:inline-block; padding:4px 8px; margin:4px; border-radius:6px; border:1px solid #ccc; cursor:pointer; }
+    .highlight { background:#ffe08a; }
+    #adjacency-output { background:#f8f8f8; padding:10px; border-radius:6px; white-space: pre-wrap; }
+    #status { margin-top:10px; font-weight:600; }
+  </style>
 </head>
 <body>
   <div class="container">
-    <input type="hidden" id="csrf_token" value={% csrf_token %}
     <h1>3D Molecule Generator</h1>
 
     <div class="input-row">
-      <input type="text" id="input_text" placeholder="Enter SMILES (e.g., CCO)" size="40">
-      <button onclick="generateMolecule()">Generate</button>
+      <input type="text" id="input_text" placeholder="Enter molecule name or SMILES" size="40">
+      <button id="generate-btn">Generate</button>
     </div>
 
     <div id="status"></div>
     <div id="props"></div>
     <div id="viewer"></div>
+
+    <h3>Atoms</h3>
+    <div id="labels"></div>
+
+    <h3>Connections (adjacency)</h3>
+    <pre id="adjacency-output">No molecule generated yet.</pre>
   </div>
+
+  <script>
+    // Helper to get CSRF token from cookie
+    function getCookie(name) {
+      let cookieValue = null;
+      if (document.cookie && document.cookie !== '') {
+        const cookies = document.cookie.split(';');
+        for (let i = 0; i < cookies.length; i++) {
+          const cookie = cookies[i].trim();
+          if (cookie.substring(0, name.length + 1) === (name + '=')) {
+            cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+            break;
+          }
+        }
+      }
+      return cookieValue;
+    }
+    const csrftoken = getCookie('csrftoken');
+
+    const input = document.getElementById('input_text');
+    const btn = document.getElementById('generate-btn');
+    const status = document.getElementById('status');
+    const propsDiv = document.getElementById('props');
+    const labelsDiv = document.getElementById('labels');
+    const adjacencyDiv = document.getElementById('adjacency-output');
+    const viewerDiv = document.getElementById('viewer');
+
+    let viewer = $3Dmol.createViewer(viewerDiv, {backgroundColor: 'white'});
+
+    async function generateMolecule() {
+      const val = input.value.trim();
+      if (!val) {
+        status.textContent = "Please enter a molecule name or SMILES.";
+        return;
+      }
+
+      status.textContent = "Generating molecule...";
+      propsDiv.innerHTML = "";
+      labelsDiv.innerHTML = "";
+      adjacencyDiv.textContent = "Loading...";
+
+      const fd = new FormData();
+      fd.append("input_text", val);
+
+      try {
+        const res = await fetch("{% url 'generate' %}", {
+          method: "POST",
+          body: fd,
+          headers: {'X-CSRFToken': csrftoken}
+        });
+
+        const data = await res.json();
+        if (!data.success) {
+          status.textContent = data.message;
+          adjacencyDiv.textContent = "";
+          return;
+        }
+
+        status.innerHTML = `Using molecule: <b>${data.used_name}</b>` +
+          (!data.exact_match && data.suggestions.length ? ` — Did you mean: ${data.suggestions.join(", ")} ?` : "");
+
+        // Show properties
+        propsDiv.innerHTML = `Formula: ${data.properties.Formula} | Number of atoms: ${data.properties.NumAtoms}`;
+
+        // Display atoms as clickable labels
+        labelsDiv.innerHTML = '';
+        data.atoms.forEach((atom, idx) => {
+          const el = document.createElement('span');
+          el.className = 'atom-label';
+          el.textContent = atom;
+          el.dataset.index = idx;
+          el.addEventListener('click', () => {
+            document.querySelectorAll('.atom-label').forEach(x=>x.classList.remove('highlight'));
+            el.classList.add('highlight');
+
+            // Highlight atom in 3D
+            const atomObj = atomModels[idx];
+            if(atomObj){
+              viewer.setStyle({}, {stick:{}}); // reset all
+              viewer.setStyle({serial: atomObj.serial}, {stick:{color:'yellow', radius:0.3}});
+              viewer.render();
+            }
+
+            // Show adjacency
+            const lines = Object.keys(data.adjacency).map(k => `${k} -> ${data.adjacency[k].join(", ")}`);
+            adjacencyDiv.textContent = lines.join("\n");
+          });
+          labelsDiv.appendChild(el);
+        });
+
+        // Show adjacency immediately
+        const lines = Object.keys(data.adjacency).map(k => `${k} -> ${data.adjacency[k].join(", ")}`);
+        adjacencyDiv.textContent = lines.join("\n");
+
+        // Load molecule in 3D viewer
+        viewer.clear();
+        viewer.addModel(data.molblock, "mol"); // MOL block format
+        viewer.setStyle({}, {stick:{}}); // default sticks
+
+        // Add labels for each atom
+        const atomModels = viewer.getModel().selectedAtoms({});
+        data.atoms.forEach((label, idx) => {
+          const atom = atomModels[idx];
+          if(atom){
+            viewer.addLabel(label, {
+              position: {x: atom.x, y: atom.y, z: atom.z},
+              backgroundColor: 'white',
+              fontColor: 'black',
+              fontSize: 12,
+              showBackground: true
+            });
+          }
+        });
+
+        viewer.zoomTo();
+        viewer.render();
+
+      } catch (err) {
+        console.error(err);
+        status.textContent = "Error generating molecule.";
+        adjacencyDiv.textContent = "";
+      }
+    }
+
+    btn.addEventListener('click', generateMolecule);
+    input.addEventListener('keypress', (e) => { if(e.key === "Enter") generateMolecule(); });
+
+  </script>
 </body>
 </html>
