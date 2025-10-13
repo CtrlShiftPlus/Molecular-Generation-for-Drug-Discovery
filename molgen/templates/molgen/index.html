@@ -2,25 +2,234 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <title>3D Molecule Generator</title>
-  <link rel="stylesheet" href="{% static 'molgen/css/style.css' %}">
-  <script src="https://unpkg.com/3dmol/build/3Dmol-min.js"></script>
-  <script src="{% static 'molgen/js/viewer.js' %}"></script>
+<meta charset="utf-8">
+<title>3D Molecule Generator</title>
+<link rel="stylesheet" href="{% static 'molgen/css/style.css' %}">
+<script src="https://unpkg.com/3dmol/build/3Dmol-min.js"></script>
+<meta name="csrf-token" content="{{ csrf_token }}">
+<style>
+/* ---- Dark Theme & Typography ---- */
+body {
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    margin: 0;
+    padding: 0;
+    background-color: #0d1117;
+    color: #fff;
+    overflow-x: hidden;
+}
+
+.container {
+    max-width: 1200px;
+    margin: 50px auto;
+    position: relative;
+    z-index: 2;
+    text-align: center;
+}
+
+h1 {
+    font-size: 2.8rem;
+    margin-bottom: 20px;
+    color: #00ffc6;
+    text-shadow: 0 0 10px #00ffc6, 0 0 20px #00ffc6;
+}
+
+.input-row {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 15px;
+}
+
+input {
+    padding: 10px 15px;
+    font-size: 16px;
+    border-radius: 8px;
+    border: none;
+    width: 300px;
+    background: #1b1f27;
+    color: #fff;
+    outline: none;
+    box-shadow: 0 0 5px #00ffc6;
+    transition: all 0.3s ease;
+}
+
+input:focus {
+    box-shadow: 0 0 15px #00ffc6;
+}
+
+button {
+    padding: 10px 20px;
+    font-size: 16px;
+    font-weight: bold;
+    border-radius: 8px;
+    border: none;
+    cursor: pointer;
+    background: #00ffc6;
+    color: #0d1117;
+    transition: all 0.3s ease;
+}
+
+button:hover {
+    background: #00e0a3;
+    transform: scale(1.05);
+}
+
+#status {
+    margin-top: 10px;
+    font-weight: bold;
+    color: #00ffc6;
+}
+
+#props {
+    margin-top: 5px;
+    font-family: monospace;
+    background-color: #1b1f27;
+    padding: 10px;
+    border-radius: 8px;
+    border: 1px solid #00ffc6;
+    color: #fff;
+}
+
+#viewer {
+    width: 100%;
+    height: 500px;
+    margin-top: 20px;
+    border-radius: 12px;
+    border: 1px solid #00ffc6;
+    background-color: #1b1f27;
+    position: relative;
+    box-shadow: 0 0 20px #00ffc6;
+}
+
+#labels {
+    margin-top: 15px;
+}
+
+.atom-label {
+    display: inline-block;
+    padding: 5px 10px;
+    margin: 4px;
+    border-radius: 6px;
+    border: 1px solid #00ffc6;
+    cursor: pointer;
+    transition: all 0.3s ease;
+    color: #00ffc6;
+}
+
+.atom-label:hover {
+    background: #00ffc6;
+    color: #0d1117;
+    transform: scale(1.1);
+    box-shadow: 0 0 10px #00ffc6;
+}
+
+.highlight {
+    background: #00e0a3 !important;
+    color: #0d1117 !important;
+}
+
+#adjacency-output {
+    background: #1b1f27;
+    color: #fff;
+    padding: 10px;
+    border-radius: 8px;
+    margin-top: 10px;
+    font-family: monospace;
+    border: 1px solid #00ffc6;
+}
+
+/* ---- Particle background animation ---- */
+#particleCanvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+    pointer-events: none;
+}
+</style>
 </head>
 <body>
-  <div class="container">
-    <input type="hidden" id="csrf_token" value={% csrf_token %}
-    <h1>3D Molecule Generator</h1>
 
-    <div class="input-row">
-      <input type="text" id="input_text" placeholder="Enter SMILES (e.g., CCO)" size="40">
-      <button onclick="generateMolecule()">Generate</button>
-    </div>
+<canvas id="particleCanvas"></canvas>
 
-    <div id="status"></div>
-    <div id="props"></div>
-    <div id="viewer"></div>
+<div class="container">
+  <h1>MolGen AI Chat</h1>
+  <div class="input-row">
+    <input type="text" id="input_text" placeholder="Enter molecule name or SMILES">
+    <button id="generate-btn">Generate</button>
   </div>
+  <div id="status"></div>
+  <div id="props"></div>
+  <div id="viewer"></div>
+  <h3>Atoms</h3>
+  <div id="labels"></div>
+  <h3>Connections (adjacency)</h3>
+  <pre id="adjacency-output">No molecule generated yet.</pre>
+</div>
+
+<script>
+const generateURL = "{% url 'generate' %}";
+</script>
+<script src="{% static 'molgen/js/viewer.js' %}"></script>
+
+<script>
+// ---- Floating particle background ----
+const canvas = document.getElementById('particleCanvas');
+const ctx = canvas.getContext('2d');
+let w = canvas.width = window.innerWidth;
+let h = canvas.height = window.innerHeight;
+
+window.addEventListener('resize', () => {
+    w = canvas.width = window.innerWidth;
+    h = canvas.height = window.innerHeight;
+});
+
+class Particle {
+    constructor() {
+        this.x = Math.random() * w;
+        this.y = Math.random() * h;
+        this.size = Math.random() * 2 + 1;
+        this.speedX = (Math.random()-0.5) * 0.5;
+        this.speedY = (Math.random()-0.5) * 0.5;
+        this.color = '#00ffc6';
+    }
+
+    update() {
+        this.x += this.speedX;
+        this.y += this.speedY;
+
+        if(this.x < 0 || this.x > w) this.speedX *= -1;
+        if(this.y < 0 || this.y > h) this.speedY *= -1;
+    }
+
+    draw() {
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI*2);
+        ctx.fillStyle = this.color;
+        ctx.shadowColor = this.color;
+        ctx.shadowBlur = 8;
+        ctx.fill();
+    }
+}
+
+const particles = [];
+for(let i=0; i<120; i++) particles.push(new Particle());
+
+function animateParticles() {
+    ctx.clearRect(0,0,w,h);
+    particles.forEach(p => {
+        p.update();
+        p.draw();
+    });
+    requestAnimationFrame(animateParticles);
+}
+
+animateParticles();
+</script>
+
 </body>
 </html>
